@@ -9,7 +9,10 @@ import { OVERLAY_JXA } from './overlay-script';
 import { Geometry } from './geometry';
 import { APPLET_BUNDLE_ID, APPLET_NAME, APPLET_SOURCE, APPLET_VERSION } from './automation-applet';
 import { createHash, randomUUID } from 'node:crypto';
-import { Inflight, STOPPED_TEXT, StopRegistry, freshStoppedText } from './stop';
+import { INTERRUPTED_TEXT, Inflight, STOPPED_TEXT, StopRegistry } from './stop';
+
+/** What a call cut short answers: a revocation says so, anything else is a plain «Стоп». */
+const cutText = (signal?: AbortSignal) => (signal?.reason === 'revoke' ? STOPPED_TEXT : INTERRUPTED_TEXT);
 
 const MAX_TEXT = 60_000;
 const APP = '/Applications/CuaDriver.app';
@@ -152,7 +155,7 @@ async function appOf(pid: number): Promise<{ pid: number; bundleId: string | nul
 }
 
 /** Downloads one release, checks its sha256 and Developer ID team, then installs the app and CLI link. */
-async function install(version: string, teamId: string): Promise<{ ok: boolean; log: string }> {
+async function install(version: string, teamId: string, pinned?: Record<string, string>): Promise<{ ok: boolean; log: string }> {
   if (process.platform !== 'darwin') return { ok: false, log: 'Не macOS.' };
   const log: string[] = [];
   const dir = await mkdtemp(join(tmpdir(), 'bb-cua-install-'));
@@ -171,6 +174,10 @@ async function install(version: string, teamId: string): Promise<{ ok: boolean; 
     const sums = await readFile(join(dir, 'SHA256SUMS'), 'utf8');
     const expected = sums.split('\n').map(l => l.trim().split(/\s+/)).find(p => p[1]?.replace(/^\*/, '') === asset)?.[0];
     if (!expected) throw new Error('В SHA256SUMS нет записи для архива.');
+    if (pinned) {
+      if (!pinned[target]) throw new Error(`Для ${target} в плагине нет проверенного sha256.`);
+      if (pinned[target] !== expected) throw new Error(`SHA256SUMS релиза не совпадает с проверенным в плагине: ${expected} ≠ ${pinned[target]}`);
+    }
     const actual = (await step('Посчитан sha256', '/usr/bin/shasum', ['-a', '256', join(dir, asset)])).split(/\s+/)[0];
     if (actual !== expected) throw new Error(`sha256 не совпал: ${actual} ≠ ${expected}`);
     log.push('✓ sha256 совпал');
@@ -250,24 +257,28 @@ const driverBusy = new Map<string, number>();
 type Caption = { title: string; step: string; session: string; label?: string };
 
 /**
- * Stops one session: blocks it until an explicit resume, aborts its calls in
- * flight and, if a driver action is running, stops the driver daemon (the only
- * way to cut a running batch short, checked on a MacBook; it restarts on the
- * next call). Also revokes
- * the session inside the driver, so a direct `cua-driver call` with this label
- * is refused too.
+ * «Стоп» for one session: aborts its calls in flight and, if a driver action is
+ * running, stops the driver daemon (the only way to cut a running batch short,
+ * checked on a MacBook; it restarts on the next call). Access stays: the next
+ * turn works as before.
+ *
+ * With `revoke`, the session is also written to the revoked lists until an
+ * explicit resume, and revoked inside the driver, so a direct
+ * `cua-driver call` with this label is refused too.
  */
-async function halt(session: string, reason: string): Promise<{ aborted: number }> {
-  await stops.stop(session);
+async function halt(session: string, revoke: boolean): Promise<{ aborted: number }> {
+  if (revoke) await stops.stop(session);
   // Aborting a call with a driver action running also stops the daemon (see `cut` in `call`).
-  const aborted = inflight.abort(session, reason);
-  const driver = process.platform === 'darwin' ? await driverPath() : null;
-  if (driver) await run(driver, ['revoke', '--session', session], 10_000);
-  await stoppedOverlay(session).catch(() => undefined);
+  const aborted = inflight.abort(session, revoke ? 'revoke' : 'stop');
+  if (revoke) {
+    const driver = process.platform === 'darwin' ? await driverPath() : null;
+    if (driver) await run(driver, ['revoke', '--session', session], 10_000);
+  }
+  await stoppedOverlay(session, revoke).catch(() => undefined);
   return { aborted };
 }
 
-/** While calls run, watch for a HUD «Stop» click and for stops written by other plugins. */
+/** While calls run, watch for a HUD «Stop» click and for revocations written by other plugins. */
 let watchTimer: ReturnType<typeof setInterval> | null = null;
 let watchTick = 0;
 let watching = false;
@@ -279,10 +290,11 @@ function watchStops(): void {
     watching = true;
     void (async () => {
       const click = await stops.pendingClick();
-      if (click) { await stops.collectClick(); if (inflight.count(click)) await halt(click, 'user'); }
+      // A click for a session with nothing running waits for that session's next call (see `call`).
+      if (click && inflight.count(click)) { await stops.consumeClick(); await halt(click, false); }
       if (++watchTick % 4 === 0) {
         const all = await stops.stopped();
-        for (const s of Object.keys(all)) if (inflight.count(s)) await halt(s, 'user');
+        for (const s of Object.keys(all)) if (inflight.count(s)) await halt(s, true);
       }
     })().catch(() => undefined).finally(() => { watching = false; });
   }, 250);
@@ -343,11 +355,11 @@ async function showOverlay(caption: Caption, pos: Point | null, ttlMs: number, o
 }
 
 /** Session stopped: the HUD says so and hides. */
-async function stoppedOverlay(session: string): Promise<void> {
+async function stoppedOverlay(session: string, revoked = false): Promise<void> {
   progress.delete(session);
   await mkdir(OVERLAY_DIR, { recursive: true });
   const tmp = `${OVERLAY_STATE}.tmp`;
-  await writeFile(tmp, JSON.stringify({ seq: ++overlaySeq, end: true, stopped: true, session }));
+  await writeFile(tmp, JSON.stringify({ seq: ++overlaySeq, end: true, stopped: true, revoked, session }));
   await rename(tmp, OVERLAY_STATE);
 }
 
@@ -437,7 +449,7 @@ async function runAppleScript(script: string, timeoutMs: number, signal?: AbortS
     // The helper runs the script in its own process (the request path is its last argument): kill it on Stop or timeout.
     const kill = () => run('/usr/bin/pkill', ['-f', req], 10_000);
     while (Date.now() < until) {
-      if (signal?.aborted) { await kill(); return { ok: false, text: freshStoppedText(), timedOut: false, aborted: true }; }
+      if (signal?.aborted) { await kill(); return { ok: false, text: cutText(signal), timedOut: false, aborted: true }; }
       try {
         const text = await readFile(out, 'utf8');
         const ok = text.startsWith('OK');
@@ -471,10 +483,16 @@ export default experimental_defineHostEntry({
       if (session && input.session === undefined && (await schemaOf(driver, tool))?.props.session) input.session = session;
       await ensureDaemon(driver);
       if (session) {
-        const fresh = (await stops.pendingClick()) === session;    // the HUD click is being collected right now
         if (await stops.isStopped(session)) {
           await prepareCursor(driver, session, false).catch(() => undefined);
-          return { ok: false, exitCode: 75, text: fresh ? freshStoppedText() : STOPPED_TEXT, image: null };
+          return { ok: false, exitCode: 75, text: STOPPED_TEXT, image: null };
+        }
+        // «Стоп» clicked on the HUD between calls: this call is the one it stops.
+        if ((await stops.pendingClick()) === session) {
+          await stops.consumeClick();
+          await prepareCursor(driver, session, false).catch(() => undefined);
+          await stoppedOverlay(session).catch(() => undefined);
+          return { ok: false, exitCode: 75, text: INTERRUPTED_TEXT, image: null };
         }
       }
       // From here the call can be cut short: HUD «Stop», `stop` RPC, BB thread stop (ctx.signal).
@@ -512,8 +530,7 @@ export default experimental_defineHostEntry({
           const png = join(dir, 'shot.png');
           const argv = ['call', tool, JSON.stringify(input)];
           if (wantImage) argv.push('--screenshot-out-file', png);
-          const stoppedResult = { ok: false, exitCode: 75, text: freshStoppedText(), image: null };
-          if (signal.aborted) return stoppedResult;
+          if (signal.aborted) return { ok: false, exitCode: 75, text: cutText(signal), image: null };
           const key = session ?? '';
           // A running driver action (a run_steps batch especially) ends only when the daemon stops.
           const cut = () => { if ((driverBusy.get(key) ?? 0) > 0) void run(driver, ['stop'], 15_000).then(() => { daemonOkAt = 0; }); };
@@ -524,15 +541,15 @@ export default experimental_defineHostEntry({
             finally { signal.removeEventListener('abort', cut); driverBusy.set(key, (driverBusy.get(key) ?? 1) - 1); if (!driverBusy.get(key)) driverBusy.delete(key); }
           };
           let r = await drive();
-          if (signal.aborted) return stoppedResult;
+          if (signal.aborted) return { ok: false, exitCode: 75, text: cutText(signal), image: null };
           // The daemon can report itself up a moment before its socket accepts calls.
           if (r.code !== 0 && /daemon is not running/i.test(r.stdout + r.stderr)) {
             daemonOkAt = 0;
             await new Promise(res => setTimeout(res, 1500));
             await ensureDaemon(driver);
-            if (signal.aborted) return stoppedResult;
+            if (signal.aborted) return { ok: false, exitCode: 75, text: cutText(signal), image: null };
             r = await drive();
-            if (signal.aborted) return stoppedResult;
+            if (signal.aborted) return { ok: false, exitCode: 75, text: cutText(signal), image: null };
           }
           const image = wantImage ? await loadImage(png, dir, maxImageWidth) : null;
           let text = joinOut(r);
@@ -585,14 +602,14 @@ export default experimental_defineHostEntry({
       child.unref();
       return { started: true };
     },
-    install: ({ version, teamId }) => install(version, teamId),
+    install: ({ version, teamId, sha256 }) => install(version, teamId, sha256),
     applescript: async ({ script, timeoutMs, display, session: sessionIn }, ctx) => {
       if (process.platform !== 'darwin') throw new Error('Не macOS.');
       // The thread's session is checked even when the HUD is off.
       const session = sessionIn ?? display?.session ?? null;
       if (session) {
-        const fresh = (await stops.pendingClick()) === session;
-        if (await stops.isStopped(session)) return { ok: false, text: fresh ? freshStoppedText() : STOPPED_TEXT, timedOut: false };
+        if (await stops.isStopped(session)) return { ok: false, text: STOPPED_TEXT, timedOut: false };
+        if ((await stops.pendingClick()) === session) { await stops.consumeClick(); await stoppedOverlay(session).catch(() => undefined); return { ok: false, text: INTERRUPTED_TEXT, timedOut: false }; }
       }
       if (display) await showOverlay(display, null, timeoutMs, { theme: display.theme ?? 'dark', count: true }).catch(() => undefined);
       const flight = inflight.begin(session ?? '', ctx?.signal);
@@ -609,12 +626,16 @@ export default experimental_defineHostEntry({
     endSession: async ({ session }) => { await endOverlay(session).catch(() => undefined); return { ok: true }; },
     stopped: async () => ({ sessions: Object.entries(await stops.stopped()).map(([session, at]) => ({ session, at })) }),
     stop: async ({ session }) => {
-      const { aborted } = await halt(session, 'stop');
+      const { aborted } = await halt(session, false);
+      return { ok: true, aborted };
+    },
+    revoke: async ({ session }) => {
+      const { aborted } = await halt(session, true);
       return { ok: true, aborted };
     },
     unstop: async ({ session }) => {
       await stops.resume(session);
-      // Re-open the driver session revoked on Stop.
+      // Re-open the driver session closed by the revocation.
       const driver = process.platform === 'darwin' ? await driverPath() : null;
       if (driver) await run(driver, ['call', 'start_session', JSON.stringify({ session })], 15_000);
       return { ok: true };

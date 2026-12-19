@@ -5,6 +5,7 @@ import type React from 'react';
 import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
 import type { rpcContract, MachineView } from './contract';
 import type { MachinePolicy } from './policy';
+import { DRIVER, compareVersions, newerUpstream } from './driver';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Icon } from '@/components/ui/icon';
@@ -27,7 +28,7 @@ function Toggle({ checked, disabled, label, hint, onChange }: { checked: boolean
   </label>;
 }
 
-function MacCard({ m, latest, rpc, reload }: { m: MachineView; latest: string | null; rpc: Rpc; reload: () => void }) {
+function MacCard({ m, latest, pinned, rpc, reload }: { m: MachineView; latest: string | null; pinned: string; rpc: Rpc; reload: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [shot, setShot] = useState<string | null>(null);
@@ -40,7 +41,9 @@ function MacCard({ m, latest, rpc, reload }: { m: MachineView; latest: string | 
   }, [reload]);
   const save = (patch: Partial<MachinePolicy>) => act('policy', async () => { await rpc.call('setPolicy', { hostId: m.id, policy: { ...m.policy, ...patch } }); });
   const p = m.permissions;
-  const outdated = !!(m.driverVersion && latest && m.driverVersion !== latest);
+  const cmp = m.driverVersion ? compareVersions(m.driverVersion, pinned) : 0;
+  const outdated = !!m.driverVersion && cmp < 0;
+  const upstream = newerUpstream(latest, pinned);
 
   return <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
     <div className="flex items-center gap-2">
@@ -53,12 +56,13 @@ function MacCard({ m, latest, rpc, reload }: { m: MachineView; latest: string | 
 
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2 text-sm">
-        <span>Cua Driver: <span className="text-muted-foreground">{m.driverVersion ?? 'не установлен'}{outdated ? ` (есть ${latest})` : ''}</span></span>
-        {m.connected && (!m.driverVersion || outdated) && <Button size="sm" variant="outline" disabled={!!busy || !latest}
+        <span>Cua Driver: <span className="text-muted-foreground">{m.driverVersion ?? 'не установлен'}{outdated ? ` · плагин проверен с ${pinned}` : cmp > 0 ? ` · новее проверенной ${pinned}` : ''}</span></span>
+        {m.connected && (!m.driverVersion || outdated) && <Button size="sm" variant={outdated ? 'default' : 'outline'} disabled={!!busy}
           onClick={() => act('install', async () => { const r = await rpc.call('install', { hostId: m.id }); return r.log; })}>
-          {busy === 'install' ? 'Устанавливаю…' : m.driverVersion ? `Обновить до ${latest}` : `Установить ${latest ?? ''}`}
+          {busy === 'install' ? 'Устанавливаю…' : m.driverVersion ? `Обновить до ${pinned}` : `Установить ${pinned}`}
         </Button>}
       </div>
+      {upstream && <p className="text-xs text-muted-foreground">На GitHub есть Cua Driver {upstream}: с плагином пока не проверен, поэтому не предлагается. Его возьмёт следующая версия плагина.</p>}
       {m.driverVersion && <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         <Flag ok={p ? p.accessibility : null} label="Универсальный доступ" />
         <Flag ok={p ? p.screenRecording : null} label="Запись экрана" />
@@ -109,7 +113,7 @@ function Step({ n, title, done, active, children }: { n: number; title: string; 
 }
 
 /** Step-by-step connection of one Mac that agents cannot use yet. */
-function Wizard({ m, latest, rpc, reload, onClose }: { m: MachineView; latest: string | null; rpc: Rpc; reload: () => void; onClose: () => void }) {
+function Wizard({ m, pinned, rpc, reload, onClose }: { m: MachineView; pinned: string; rpc: Rpc; reload: () => void; onClose: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [screen, setScreen] = useState(true);
@@ -133,7 +137,7 @@ function Wizard({ m, latest, rpc, reload, onClose }: { m: MachineView; latest: s
       </Step>
       <Step n={2} title="Установить Cua Driver" done={driver} active={m.connected && !driver}>
         <p className="text-xs text-muted-foreground">Архив релиза проверяется по SHA-256, подписи Developer ID (Cua AI, Inc.) и Gatekeeper. Телеметрия выключается.</p>
-        <Button size="sm" disabled={!!busy || !latest} onClick={() => run('install', async () => (await rpc.call('install', { hostId: m.id })).log)}>{busy === 'install' ? 'Устанавливаю…' : `Установить ${latest ?? ''}`}</Button>
+        <Button size="sm" disabled={!!busy} onClick={() => run('install', async () => (await rpc.call('install', { hostId: m.id })).log)}>{busy === 'install' ? 'Устанавливаю…' : `Установить ${pinned}`}</Button>
       </Step>
       <Step n={3} title="Разрешения macOS" done={perms} active={driver && !perms}>
         <p className="text-xs text-muted-foreground">На самом Mac: «Системные настройки → Конфиденциальность и безопасность» → «Универсальный доступ» и «Запись экрана и системного звука» → включите CuaDriver. Если macOS предложит перезапуск — согласитесь. Позже могут появляться запросы «"BB Automation" хочет управлять …» — это AppleScript агентов, о них ниже.</p>
@@ -165,12 +169,12 @@ function StoppedAgents({ rpc }: { rpc: Rpc }) {
   useEffect(load, [load]);
   if (!list?.length) return null;
   return <section className="space-y-2 rounded-lg border border-amber-500/50 p-3 text-sm">
-    <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Остановлены кнопкой на Mac · {list.length}</h3>
+    <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Доступ к Mac отозван · {list.length}</h3>
     {list.map(e => <div key={e.hostId + e.session} className="flex items-center gap-2">
       <span className="min-w-0 flex-1 truncate">{e.title || e.threadId} <span className="text-xs text-muted-foreground">· {e.machine} · {new Date(e.at).toLocaleString()}</span></span>
       <Button size="sm" variant="outline" onClick={() => rpc.call('unstop', { hostId: e.hostId, session: e.session }).then(load)}>Разрешить снова</Button>
     </div>)}
-    <p className="text-xs text-muted-foreground">Остановка действует до «Разрешить снова» (или `bb mac-computer-use resume --thread …` из другого треда). Пока она действует, сообщения агентов и автоматизаций этому треду ждут; ваши сообщения проходят. Другие треды продолжают работать по настройкам компьютера.</p>
+    <p className="text-xs text-muted-foreground">Отзыв действует до «Разрешить снова» (или `bb mac-computer-use resume --thread …` из другого треда); пока он действует, сообщения агентов и автоматизаций этому треду ждут. Кнопка «Стоп» на Mac доступ не отзывает: она прерывает только текущее действие и ход. Сюда попадают и остановки из версии 0.5.0, когда «Стоп» ещё отзывал доступ.</p>
   </section>;
 }
 
@@ -191,7 +195,7 @@ function Journal({ rpc }: { rpc: Rpc }) {
 function Screen() {
   const rpc = useRpc<typeof rpcContract>();
   type Candidate = { orphan: string; hostId: string; reason: string; entryName: string };
-  const [data, setData] = useState<{ machines: MachineView[]; latestDriver: string | null; candidates: Candidate[]; orphans: number } | null>(null);
+  const [data, setData] = useState<{ machines: MachineView[]; latestDriver: string | null; pinnedDriver: string; candidates: Candidate[]; orphans: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [wizard, setWizard] = useState<string | null>(null);
   const reload = useCallback(() => { rpc.call('overview', null).then(d => { setData(d); setError(null); }, e => setError(errText(e))); }, [rpc]);
@@ -202,6 +206,7 @@ function Screen() {
   const others = all.filter(m => !m.policy.enabled && m.platform !== 'darwin');
   const wizardMachine = all.find(m => m.id === wizard) ?? null;
   const latest = data?.latestDriver ?? null;
+  const pinned = data?.pinnedDriver ?? DRIVER.version;
 
   return <div className="space-y-4">
     <div className="flex items-center justify-between gap-2">
@@ -214,12 +219,12 @@ function Screen() {
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!data && !error && <p className="text-sm text-muted-foreground">Загрузка…</p>}
 
-    {wizardMachine && <Wizard m={wizardMachine} latest={latest} rpc={rpc} reload={reload} onClose={() => setWizard(null)} />}
+    {wizardMachine && <Wizard m={wizardMachine} pinned={pinned} rpc={rpc} reload={reload} onClose={() => setWizard(null)} />}
 
     {data && <section className="space-y-2">
       <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">С GUI-доступом агентов · {granted.length}</h3>
       {!granted.length && <p className="text-sm text-muted-foreground">Пока ни одного компьютера.</p>}
-      {granted.map(m => <MacCard key={m.id} m={m} latest={latest} rpc={rpc} reload={reload} />)}
+      {granted.map(m => <MacCard key={m.id} m={m} latest={latest} pinned={pinned} rpc={rpc} reload={reload} />)}
     </section>}
 
     {data && <section className="space-y-2">

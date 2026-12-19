@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Inflight, StopRegistry, addStop, holdDispatch, isStoppedText, readMap, removeStop, resumeRefusal, sessionOf, STOPPED_TEXT, threadOf } from './stop.ts';
+import { CLICK_MAX_AGE_MS, HALT_TTL_MS, INTERRUPTED_TEXT, Inflight, StopRegistry, halted, isInterruptedText, type Halts, addStop, holdDispatch, isStoppedText, readMap, removeStop, resumeRefusal, sessionOf, STOPPED_TEXT, threadOf } from './stop.ts';
 import { OVERLAY_JXA } from './overlay-script.ts';
 
 async function registry() {
@@ -19,8 +19,8 @@ test('overlay passes a numeric event mask: the JXA constant bridges to 0 and Sto
   assert.match(OVERLAY_JXA, /nextEventMatchingMaskUntilDateInModeDequeue\(ANY_EVENT,/);
 });
 
-test('overlay shows a stopped session as stopped, not as done', () => {
-  assert.match(OVERLAY_JXA, /st\.stopped \? 'Агент остановлен/);
+test('overlay shows a stopped session as stopped (and a revoked one as revoked), not as done', () => {
+  assert.match(OVERLAY_JXA, /st\.stopped \? \(st\.revoked \? 'Доступ этого треда к Mac отозван' : 'Остановлено · действие прервано'\)/);
 });
 
 test('session label and thread id map both ways', () => {
@@ -55,12 +55,24 @@ test('a stop written by another plugin (shared list) blocks this one', async () 
   } finally { await cleanup(); }
 });
 
-test('a HUD Stop click is consumed once and becomes a stop', async () => {
+test('a HUD Stop click interrupts only: it is consumed once and revokes nothing', async () => {
   const { reg, files, cleanup } = await registry();
   try {
-    await writeFile(files.request, JSON.stringify({ session: 'bb-thr_cccc3', at: 42 }));
+    const now = Date.now();
+    await writeFile(files.request, JSON.stringify({ session: 'bb-thr_cccc3', at: now }));
     assert.equal(await reg.pendingClick(), 'bb-thr_cccc3');
-    assert.deepEqual(await reg.stopped(), { 'bb-thr_cccc3': 42 });
+    assert.deepEqual(await reg.stopped(), {});              // the thread keeps its access
+    await reg.consumeClick();
+    assert.equal(await reg.pendingClick(), null);
+    await assert.rejects(readFile(files.request, 'utf8'));
+    assert.deepEqual(await readMap(files.shared), {});      // Browser Relay is not blocked either
+  } finally { await cleanup(); }
+});
+
+test('a stale HUD click is dropped and does not stop a later turn', async () => {
+  const { reg, files, cleanup } = await registry();
+  try {
+    await writeFile(files.request, JSON.stringify({ session: 'bb-thr_cccc3', at: Date.now() - CLICK_MAX_AGE_MS - 1 }));
     assert.equal(await reg.pendingClick(), null);
     await assert.rejects(readFile(files.request, 'utf8'));
   } finally { await cleanup(); }
@@ -140,9 +152,18 @@ test('stopped text is recognised by the server', () => {
   assert.equal(isStoppedText('ok'), false);
 });
 
-test('only a stop that happened during the call is fresh (it stops the BB turn)', async () => {
-  const { isFreshStop, freshStoppedText } = await import('./stop.ts');
-  assert.equal(isFreshStop(freshStoppedText()), true);
-  assert.equal(isFreshStop(STOPPED_TEXT), false);
-  assert.equal(isStoppedText(freshStoppedText()), true);
+test('«Стоп» and revocation answer differently', () => {
+  assert.equal(isInterruptedText(INTERRUPTED_TEXT), true);
+  assert.equal(isStoppedText(INTERRUPTED_TEXT), false);
+  assert.equal(isInterruptedText(STOPPED_TEXT), false);
+});
+
+test('«Стоп» barrier holds for the turn and expires as a safety net', () => {
+  const halts: Halts = new Map();
+  assert.equal(halted(halts, 'thr_aaaa1'), false);
+  halts.set('thr_aaaa1', 1_000);
+  assert.equal(halted(halts, 'thr_aaaa1', 1_000 + 60_000), true);
+  assert.equal(halted(halts, 'thr_bbbb2', 1_000), false);
+  assert.equal(halted(halts, 'thr_aaaa1', 1_000 + HALT_TTL_MS + 1), false);
+  assert.equal(halts.has('thr_aaaa1'), false);
 });

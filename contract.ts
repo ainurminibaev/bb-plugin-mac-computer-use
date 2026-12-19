@@ -57,16 +57,23 @@ export const hostContract = defineRpcContract({
   grant: { input: z.null(), output: z.object({ started: z.boolean() }) },
   /** Installs a verified CuaDriver release (sha256 + Developer ID team check). */
   install: {
-    input: z.object({ version: z.string().regex(/^\d+\.\d+\.\d+$/), teamId: z.string().regex(/^[A-Z0-9]{10}$/) }),
+    input: z.object({
+      version: z.string().regex(/^\d+\.\d+\.\d+$/),
+      teamId: z.string().regex(/^[A-Z0-9]{10}$/),
+      /** Pinned sha256 per target (darwin-arm64, darwin-x86_64): the archive must match it as well as SHA256SUMS. */
+      sha256: z.record(z.string(), z.string().regex(/^[0-9a-f]{64}$/)).optional(),
+    }),
     output: z.object({ ok: z.boolean(), log: z.string() }),
   },
   /** The agent's turn ended: hide the session HUD. */
   endSession: { input: z.object({ session: z.string().max(100) }), output: z.object({ ok: z.boolean() }) },
-  /** Sessions the user stopped with the overlay's «Stop agent» button. */
+  /** Sessions whose access was revoked (also 0.5.0 stops, which revoked). */
   stopped: { input: z.null(), output: z.object({ sessions: z.array(z.object({ session: z.string(), at: z.number() })) }) },
   unstop: { input: z.object({ session: z.string().max(100) }), output: z.object({ ok: z.boolean() }) },
-  /** Stops one session now: blocks it until `unstop`, aborts its calls in flight (driver batch, AppleScript). */
+  /** «Стоп»: aborts the session's calls in flight (driver batch, AppleScript); access stays. */
   stop: { input: z.object({ session: z.string().min(1).max(100) }), output: z.object({ ok: z.boolean(), aborted: z.number() }) },
+  /** Revokes the session's access until `unstop`, aborting its calls in flight. */
+  revoke: { input: z.object({ session: z.string().min(1).max(100) }), output: z.object({ ok: z.boolean(), aborted: z.number() }) },
   /** Runs AppleScript through the «BB Automation» helper so macOS names it, not the BB host, in Automation prompts. */
   applescript: {
     input: z.object({ script: z.string().min(1).max(50_000), timeoutMs: z.number().int().min(1000).max(300_000), display: z.object({ title: z.string().max(200), step: z.string().max(200), session: z.string().max(100), label: z.string().max(80).optional(), theme: z.enum(['dark', 'light', 'accent']).default('dark') }).nullable(), session: z.string().max(100).nullable().default(null) }),
@@ -96,6 +103,8 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       machines: z.array(machineViewSchema),
       latestDriver: z.string().nullable(),
+      /** The Cua Driver release this plugin version was checked with: the only one it installs. */
+      pinnedDriver: z.string(),
       /** Entries left from an earlier BB install that may belong to a current computer. */
       candidates: z.array(z.object({ orphan: z.string(), hostId: z.string(), reason: z.string(), entryName: z.string() })),
       orphans: z.number(),
@@ -111,8 +120,10 @@ export const rpcContract = defineRpcContract({
   grant: { input: z.object({ hostId: z.string() }), output: z.object({ started: z.boolean() }) },
   stopped: { input: z.null(), output: z.object({ entries: z.array(z.object({ hostId: z.string(), machine: z.string(), session: z.string(), threadId: z.string(), title: z.string(), at: z.number() })) }) },
   unstop: { input: z.object({ hostId: z.string(), session: z.string() }), output: z.object({ ok: z.boolean() }) },
-  /** Stop a BB thread on one Mac (or all when hostId is null): abort in flight, block until resume, stop the turn. */
+  /** «Стоп» for a BB thread on one Mac (or all when hostId is null): abort in flight, stop the turn; access stays. */
   stop: { input: z.object({ hostId: z.string().nullable().default(null), threadId: z.string().regex(/^thr_[A-Za-z0-9]{4,64}$/) }), output: z.object({ ok: z.boolean(), text: z.string() }) },
+  /** Revoke a BB thread's access on one Mac (or all): abort in flight, stop the turn, hold its queue until resume. */
+  revoke: { input: z.object({ hostId: z.string().nullable().default(null), threadId: z.string().regex(/^thr_[A-Za-z0-9]{4,64}$/) }), output: z.object({ ok: z.boolean(), text: z.string() }) },
   resume: { input: z.object({ hostId: z.string().nullable().default(null), threadId: z.string().regex(/^thr_[A-Za-z0-9]{4,64}$/) }), output: z.object({ ok: z.boolean(), text: z.string() }) },
   journal: {
     input: z.null(),

@@ -196,11 +196,11 @@ function run(argv) {
       if (st && st.quit) break;
       if (st && st.seq !== lastSeq) {
         lastSeq = st.seq;
-        if (st.end) { if (session && (!st.session || st.session === session)) finish(st.stopped ? 'Агент остановлен · доступ этого треда отозван' : 'Готово · BB', st.stopped ? 3000 : 1500); }
+        if (st.end) { if (session && (!st.session || st.session === session)) finish(st.stopped ? (st.revoked ? 'Доступ этого треда к Mac отозван' : 'Остановлено · действие прервано') : 'Готово · BB', st.stopped ? 3000 : 1500); }
         else startOrUpdate(st);
       }
     }
-    if (stoppedClick) { stoppedClick = false; finish('Агент остановлен · доступ этого сеанса отозван', 3000); }
+    if (stoppedClick) { stoppedClick = false; finish('Остановлено · действие прервано', 3000); }
     if (active) {
       const c = cursor();                                                // the arrow rides on the real pointer
       if (Math.abs(c.x - lastPtr.x) > 0.5 || Math.abs(c.y - lastPtr.y) > 0.5) { placePointer(c); lastPtr = c; }

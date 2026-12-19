@@ -2,6 +2,22 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/), versions: [SemVer](https://semver.org/). Git tags: `vX.Y.Z`.
 
+## [0.6.0] — 2026-12-19
+
+### Changed
+- «Стоп» no longer revokes access. The HUD button, a BB thread stop during a Mac action and `bb mac-computer-use stop` cut the action in flight short and stop the current turn; the Mac stays closed to the thread only until that turn ends (thread idle or a new message; a 10-minute safety net). The thread and BB keep their access for the next turn: nothing is written to the stop lists, `cua-driver revoke` is not called, the queue is not held, Browser Relay is not blocked. The agent gets `INTERRUPTED_BY_USER`.
+- A HUD click with nothing running is taken by that thread's next call (as before), but a click older than 2 minutes is dropped, so it cannot interrupt a later turn.
+- Cua Driver is pinned: the plugin installs and offers only the release it was checked with (`driver.ts`, now 0.54.0), with its sha256 pinned per target as well as checked against the release's `SHA256SUMS`. A newer GitHub release is shown as «not checked», without a button. Raising the driver is a new plugin version, so a plugin update is what offers the driver update. Nothing updates the driver by itself.
+
+### Added
+- `bb mac-computer-use revoke --thread thr_… [--machine <Mac>]` and settings RPC `revoke`: the old 0.5.0 Stop — abort, stop the turn, revoke on the Mac and in the driver, hold the queue until «Разрешить снова» (`resume`). Host RPC `revoke {session}`; host `stop {session}` now only aborts.
+- `bb mac-computer-use driver [--check] [--json]`: the checked, installed (per Mac) and latest GitHub driver versions; `--check` exits 1 when something needs doing.
+- When a Mac's driver is not the checked release, the agent hears it once per thread (and in `mac_tool_info status`) and is told to offer the update, not to do it.
+- `scripts/release-check.sh` checks the pinned sha256 against the release and says when GitHub has a newer driver.
+
+### Compatibility
+- Stops recorded by 0.5.0 (`stopped-sessions.json`, the shared `bb-agent-stop/stopped-threads.json`, the BB `stopped-threads` record) stay revocations: they are listed under «Доступ к Mac отозван» and lifted only by «Разрешить снова». Upgrading gives no thread its access back.
+
 ## [0.5.0] — 2026-11-25
 
 ### Fixed

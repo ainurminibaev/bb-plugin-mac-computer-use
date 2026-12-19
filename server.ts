@@ -1,9 +1,10 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { PluginCliError, cliCommand, defineCli } from '@get-bb/plugin-sdk';
-import { addStop, holdDispatch, isFreshStop, isStoppedText, removeStop, resumeRefusal, sessionOf, type StoppedThreads } from './stop';
+import { addStop, halted, holdDispatch, isInterruptedText, isStoppedText, removeStop, resumeRefusal, sessionOf, type Halts, type StoppedThreads } from './stop';
 import { z } from 'zod';
 import { agentRpcContract, hostContract, rpcContract, type CallResult, type MachineView } from './contract';
 import { scriptTargets } from './automation-applet';
+import { DRIVER, driverNotice, newerUpstream } from './driver';
 import { appAllowed, bindOrphan, caption, collectPids, decide, decideScript, normName, parsePolicy, rebindOrphans, type BindCandidate, type HostTraits, policyFor, policyFileSchema, type MachinePolicy } from './policy';
 export type { rpcContract } from './contract';
 
@@ -88,6 +89,17 @@ export default function plugin(bb: BbPluginApi) {
   /** Resolves an explicit machine reference to a connected macOS host with the driver. */
   // Machine lookups cost a host round trip each; keep a verified Mac for a minute.
   const macCache = new Map<string, { at: number; value: { id: string; name: string } }>();
+  /** Driver version per Mac, seen when the Mac is resolved; a thread hears about a mismatch once per Mac. */
+  const driverVersions = new Map<string, string | null>();
+  const driverTold = new Set<string>();
+  function driverNoticeOnce(hostId: string, threadId: string): string | null {
+    const key = `${hostId}:${threadId}`;
+    if (driverTold.has(key) || !driverVersions.has(hostId)) return null;
+    const notice = driverNotice(driverVersions.get(hostId) ?? null);
+    if (notice) driverTold.add(key);
+    return notice;
+  }
+
   async function resolveMac(ref: string): Promise<{ id: string; name: string }> {
     const hit = macCache.get(ref);
     if (hit && Date.now() - hit.at < 60_000) return hit.value;
@@ -110,6 +122,7 @@ export default function plugin(bb: BbPluginApi) {
     const info = await host.call('info', null, { hostId: m.id });
     if (info.platform !== 'darwin') throw new Error(`${m.name} — не Mac (${info.platform}).`);
     if (!info.driver) throw new Error(`На ${m.name} не установлен Cua Driver: его ставят в настройках плагина Mac Computer Use.`);
+    driverVersions.set(m.id, info.version);
     return { id: m.id, name: m.name };
   }
 
@@ -176,6 +189,7 @@ export default function plugin(bb: BbPluginApi) {
     const wantImage = policy.screen && (tool === 'get_desktop_state' || tool === 'zoom' || (tool === 'get_window_state' && args.include_screenshot !== false));
     const tHost = Date.now();
     if (signal?.aborted) return stoppedByBb(target, threadId, tool, why);
+    if (halted(halts, threadId)) return refusedInTurn(target, threadId, tool, why);
     let r: CallResult;
     try {
       r = await host.call('call', { tool, args: JSON.stringify(args), session, wantImage, maxImageWidth: Number(maxImageWidth) || 1568, display }, { hostId: target.id, timeoutMs: 180_000, ...(signal ? { signal } : {}) });
@@ -183,13 +197,13 @@ export default function plugin(bb: BbPluginApi) {
       if (signal?.aborted) return stoppedByBb(target, threadId, tool, why);
       throw e;
     }
-    if (isStoppedText(r.text)) {
-      await onMacStop(target, threadId, tool, why, isFreshStop(r.text));
-      return fail(STOPPED_MESSAGE(target.name));
-    }
+    const stopped = await onMacStopResult(target, threadId, tool, why, r.text);
+    if (stopped) return stopped;
     void journal({ machine: target.name, threadId, tool, why, result: r.ok ? 'ok' : `ошибка ${r.exitCode}` });
     bb.log.info(`mac-computer-use timing ${tool}: total ${Date.now() - t0} ms, before host call ${tHost - t0} ms, host call ${Date.now() - tHost} ms`);
     const res = toResult(target, tool, r);
+    const notice = driverNoticeOnce(target.id, threadId);
+    if (notice) (res.content[0] as { text: string }).text += `\n\n${notice}`;
     res.content[0] = { type: 'text', text: `Причина GUI: ${why}\n${(res.content[0] as { text: string }).text}` };
     return res;
   }
@@ -250,11 +264,19 @@ export default function plugin(bb: BbPluginApi) {
     } catch { /* the journal never blocks an action */ }
   }
 
-  // ---- Stop agent: in flight, the queue, and the block until an explicit resume ----
+  // ---- «Стоп» (this action, this turn) and revoking access (until «Разрешить снова») ----
 
-  const STOPPED_MESSAGE = (mac: string) => `[${mac}] Агент остановлен на Mac (кнопка «Стоп», остановка треда или bb mac-computer-use stop): действие прервано, доступ этого треда к Mac отозван до явного «Разрешить снова». Не повторяй действия на Mac и не обходи остановку — ни через bb terminal, ни через browser-relay, ни через osascript; сообщи пользователю и жди его решения.`;
+  const INTERRUPTED_MESSAGE = (mac: string) => `[${mac}] Пользователь нажал «Стоп»: действие на Mac прервано, ход остановлен. До конца этого хода Mac для треда закрыт; доступ не отозван — в следующем ходе, когда пользователь напишет, можно продолжать. Не повторяй действие и не обходи остановку (bb terminal, browser-relay, osascript); сообщи пользователю и жди его слова.`;
+  const REVOKED_MESSAGE = (mac: string) => `[${mac}] Доступ этого треда к Mac отозван пользователем до явного «Разрешить снова». Не повторяй действия на Mac и не обходи запрет — ни через bb terminal, ни через browser-relay, ни через osascript; сообщи пользователю и жди его решения.`;
 
-  /** Threads stopped on some Mac, cached in memory: the dispatch hook must answer in milliseconds. */
+  /** «Стоп» barrier: threads whose current turn was stopped (in memory: a restart ends the turn anyway). */
+  const halts: Halts = new Map();
+  const haltTurn = (threadId: string) => { halts.set(threadId, Date.now()); };
+  // The turn ended, or a new message starts the next one: the barrier is lifted.
+  bb.events.on('thread.idle', ({ thread }) => { halts.delete(thread.id); });
+  bb.events.on('message.dispatched', ({ entry }) => { halts.delete(entry.threadId); });
+
+  /** Revoked threads, cached in memory: the dispatch hook must answer in milliseconds. */
   let stoppedThreads: StoppedThreads = {};
   const stoppedLoaded = bb.storage.kv.get<StoppedThreads>('stopped-threads').then(v => { stoppedThreads = v ?? {}; }).catch(() => undefined);
   async function saveStopped(next: StoppedThreads): Promise<void> {
@@ -269,32 +291,48 @@ export default function plugin(bb: BbPluginApi) {
     await stoppedLoaded;
     const had = !!stoppedThreads[threadId];
     await saveStopped(removeStop(stoppedThreads, threadId, hostId ? [hostId] : null));
-    // The thread is free again: let its held queue go.
+    // Access is back: let its held queue go.
     if (had && !stoppedThreads[threadId]) await bb.experimental_hooks.recheck('message.dispatch').catch(() => undefined);
   }
 
-  /** Stops the BB thread itself: its terminal commands and other tools end with it. */
+  /** Stops the BB thread's turn: its terminal commands and other tools end with it. */
   async function stopBbThread(threadId: string): Promise<boolean> {
     try { await bb.sdk.threads.stop({ threadId }); return true; } catch { return false; }
   }
 
   /**
-   * The Mac answered «stopped»: block and journal. A fresh stop (HUD click, abort
-   * in flight) also stops the BB turn; a call refused by an earlier stop does not,
-   * so the user can still talk to the thread.
+   * The Mac answered «interrupted» (HUD «Стоп») or «revoked». «Стоп» closes the
+   * Mac for the rest of this turn and stops the turn; access stays. A revoked
+   * thread is refused and remembered; its turn is not stopped, so the user can
+   * still talk to it.
    */
-  async function onMacStop(target: { id: string; name: string }, threadId: string, tool: string, why: string, fresh: boolean): Promise<void> {
-    await journal({ machine: target.name, threadId, tool, why, result: fresh ? 'остановлено пользователем' : 'отказ: тред остановлен' });
-    await rememberStop(threadId, target.id);
-    if (fresh) void stopBbThread(threadId);
+  async function onMacStopResult(target: { id: string; name: string }, threadId: string, tool: string, why: string, text: string): Promise<ToolResult | null> {
+    if (isInterruptedText(text)) {
+      haltTurn(threadId);
+      await journal({ machine: target.name, threadId, tool, why, result: 'прервано кнопкой «Стоп»' });
+      void stopBbThread(threadId);
+      return fail(INTERRUPTED_MESSAGE(target.name));
+    }
+    if (isStoppedText(text)) {
+      await journal({ machine: target.name, threadId, tool, why, result: 'отказ: доступ отозван' });
+      await rememberStop(threadId, target.id);
+      return fail(REVOKED_MESSAGE(target.name));
+    }
+    return null;
   }
 
-  /** BB stopped the thread or cancelled the call mid-action: the Mac call was aborted; block until resume. */
+  /** A call after «Стоп» in the same turn: refused without touching the Mac. */
+  async function refusedInTurn(target: { id: string; name: string }, threadId: string, tool: string, why: string): Promise<ToolResult> {
+    await journal({ machine: target.name, threadId, tool, why, result: 'отказ: «Стоп» в этом ходе' });
+    return fail(INTERRUPTED_MESSAGE(target.name));
+  }
+
+  /** BB stopped the thread or cancelled the call mid-action: the Mac call is aborted; access stays. */
   async function stoppedByBb(target: { id: string; name: string }, threadId: string, tool: string, why: string): Promise<ToolResult> {
+    haltTurn(threadId);
     await host.call('stop', { session: sessionOf(threadId) }, { hostId: target.id, timeoutMs: 30_000 }).catch(e => bb.log.warn(`mac-computer-use: stop on ${target.id} failed: ${e}`));
-    await rememberStop(threadId, target.id);
     await journal({ machine: target.name, threadId, tool, why, result: 'прервано остановкой треда' });
-    return fail(STOPPED_MESSAGE(target.name));
+    return fail(INTERRUPTED_MESSAGE(target.name));
   }
 
   /** Connected Macs with the driver, or the given ones. */
@@ -308,23 +346,27 @@ export default function plugin(bb: BbPluginApi) {
     return out;
   }
 
-  async function stopThread(threadId: string, hostIds: string[] | null, by: string): Promise<{ ok: boolean; text: string }> {
+  /** «Стоп» (`revoke` false) or revoking access (`revoke` true) for a thread on the given Macs. */
+  async function stopThread(threadId: string, hostIds: string[] | null, by: string, revoke = false): Promise<{ ok: boolean; text: string }> {
     const macs = await macsFor(hostIds);
     const lines: string[] = [];
+    const done = revoke ? 'доступ отозван' : 'остановлено';
+    haltTurn(threadId);
     for (const m of macs) {
       try {
-        const r = await host.call('stop', { session: sessionOf(threadId) }, { hostId: m.id, timeoutMs: 30_000 });
-        await rememberStop(threadId, m.id);
-        await journal({ machine: m.name, threadId, tool: 'stop', why: by, result: r.aborted ? `остановлено, прервано действий: ${r.aborted}` : 'остановлено' });
-        lines.push(`${m.name} (${m.id}): остановлено${r.aborted ? `, прервано действий в полёте: ${r.aborted}` : ''}`);
+        const r = await host.call(revoke ? 'revoke' : 'stop', { session: sessionOf(threadId) }, { hostId: m.id, timeoutMs: 30_000 });
+        if (revoke) await rememberStop(threadId, m.id);
+        await journal({ machine: m.name, threadId, tool: revoke ? 'revoke' : 'stop', why: by, result: r.aborted ? `${done}, прервано действий: ${r.aborted}` : done });
+        lines.push(`${m.name} (${m.id}): ${done}${r.aborted ? `, прервано действий в полёте: ${r.aborted}` : ''}`);
       } catch (e) {
-        lines.push(`${m.name} (${m.id}): НЕ остановлено — ${e instanceof Error ? e.message : String(e)}`);
+        lines.push(`${m.name} (${m.id}): НЕ ${revoke ? 'отозвано' : 'остановлено'} — ${e instanceof Error ? e.message : String(e)}`);
       }
     }
     const threadStopped = await stopBbThread(threadId);
-    lines.push(threadStopped ? `Тред ${threadId}: ход остановлен; сообщения агентов и автоматизаций ждут возобновления.` : `Тред ${threadId}: ход не остановлен (не найден или уже стоит).`);
-    if (!macs.length) lines.unshift(hostIds ? 'Mac не на связи: остановка на нём не записана.' : 'Подключённых Mac нет.');
-    const ok = macs.length > 0 && lines.every(l => !l.includes('НЕ остановлено'));
+    const after = revoke ? 'сообщения агентов и автоматизаций ждут «Разрешить снова».' : 'доступ сохранён, в следующем ходе тред снова может работать на Mac.';
+    lines.push(threadStopped ? `Тред ${threadId}: ход остановлен; ${after}` : `Тред ${threadId}: ход не остановлен (не найден или уже стоит); ${after}`);
+    if (!macs.length) lines.unshift(hostIds ? `Mac не на связи: ${revoke ? 'отзыв на нём не записан' : 'на нём нечего прерывать'}.` : 'Подключённых Mac нет.');
+    const ok = (macs.length > 0 || !revoke) && lines.every(l => !l.includes(': НЕ '));
     return { ok, text: lines.join('\n') };
   }
 
@@ -336,18 +378,18 @@ export default function plugin(bb: BbPluginApi) {
       try {
         await host.call('unstop', { session: sessionOf(threadId) }, { hostId: m.id, timeoutMs: 30_000 });
         await forgetStop(threadId, m.id);
-        await journal({ machine: m.name, threadId, tool: 'resume', why: 'разрешено снова', result: 'ok' });
+        await journal({ machine: m.name, threadId, tool: 'resume', why: 'разрешено снова', result: 'доступ возвращён' });
         lines.push(`${m.name} (${m.id}): разрешено снова`);
       } catch (e) {
         lines.push(`${m.name} (${m.id}): не снято — ${e instanceof Error ? e.message : String(e)}`);
       }
     }
     if (!hostIds) await forgetStop(threadId, null);
-    if (!macs.length) lines.push('Подключённых Mac с остановкой нет; запись в BB снята.');
+    if (!macs.length) lines.push('Подключённых Mac с отзывом нет; запись в BB снята.');
     return { ok: lines.every(l => !l.includes('не снято')), text: lines.join('\n') };
   }
 
-  // Queue: while a thread is stopped, messages from agents/automations wait; the user's own go through.
+  // Queue: while a thread's access is revoked, messages from agents/automations wait; the user's own go through.
   bb.experimental_hooks.on('message.dispatch', ctx => {
     try { return holdDispatch(stoppedThreads, ctx.thread.id, String(ctx.initiator)); } catch { return { action: 'proceed' }; }
   });
@@ -362,18 +404,26 @@ export default function plugin(bb: BbPluginApi) {
   const macArg = async (v: string | undefined) => (v ? [(await resolveMac(v)).id] : null);
   bb.cli.register(defineCli({
     name: 'mac-computer-use',
-    summary: 'Остановка агента на Mac по ID треда: прерывает действия в полёте, держит очередь и блокирует Mac до явного возобновления.',
+    summary: '«Стоп» и отзыв доступа агента на Mac по ID треда: stop прерывает текущее действие и ход, revoke отзывает доступ до resume.',
     commands: {
       stop: cliCommand({
-        summary: 'Остановить тред на Mac: прервать действие, отозвать доступ, остановить ход треда в BB',
+        summary: '«Стоп»: прервать текущее действие треда на Mac и его ход в BB; доступ сохраняется',
         options: { thread: threadOpt, machine: macOpt },
         async run(input, ctx) {
           const r = await stopThread(threadArg(input.options.thread, ctx), await macArg(input.options.machine), `bb mac-computer-use stop${ctx.threadId ? ` из ${ctx.threadId}` : ''}`);
           return { exitCode: r.ok ? 0 : 1, stdout: r.text };
         },
       }),
+      revoke: cliCommand({
+        summary: 'Отозвать доступ треда к Mac до «Разрешить снова»: прервать действие, остановить ход, держать очередь',
+        options: { thread: threadOpt, machine: macOpt },
+        async run(input, ctx) {
+          const r = await stopThread(threadArg(input.options.thread, ctx), await macArg(input.options.machine), `bb mac-computer-use revoke${ctx.threadId ? ` из ${ctx.threadId}` : ''}`, true);
+          return { exitCode: r.ok ? 0 : 1, stdout: r.text };
+        },
+      }),
       resume: cliCommand({
-        summary: 'Разрешить треду снова действовать на Mac (снять остановку)',
+        summary: 'Разрешить снова: вернуть треду отозванный доступ к Mac',
         options: { thread: { ...threadOpt, description: 'ID треда (thr_…), обязательно.' }, machine: macOpt },
         async run(input, ctx) {
           if (!input.options.thread) throw new PluginCliError('нужен --thread', { code: 'thread', hint: '--thread thr_…' });
@@ -385,7 +435,7 @@ export default function plugin(bb: BbPluginApi) {
         },
       }),
       stopped: cliCommand({
-        summary: 'Остановленные треды по Mac',
+        summary: 'Треды с отозванным доступом по Mac',
         options: { json: { type: 'boolean' as const, description: 'Вывести JSON' } },
         async run(input) {
           const entries: { hostId: string; machine: string; session: string; at: number }[] = [];
@@ -394,7 +444,28 @@ export default function plugin(bb: BbPluginApi) {
             for (const s of sessions) entries.push({ hostId: m.id, machine: m.name, session: s.session, at: s.at });
           }
           if (input.options.json) return { exitCode: 0, stdout: JSON.stringify(entries, null, 2) };
-          return { exitCode: 0, stdout: entries.length ? entries.map(e => `${e.machine} (${e.hostId}): ${e.session.replace(/^bb-/, '')} — с ${new Date(e.at).toISOString()}`).join('\n') : 'Остановленных тредов нет.' };
+          return { exitCode: 0, stdout: entries.length ? entries.map(e => `${e.machine} (${e.hostId}): ${e.session.replace(/^bb-/, '')} — с ${new Date(e.at).toISOString()}`).join('\n') : 'Тредов с отозванным доступом нет.' };
+        },
+      }),
+      driver: cliCommand({
+        summary: 'Cua Driver: проверенная плагином версия, установленная на каждом Mac и последняя на GitHub. С --check код 1, если есть что сделать',
+        options: { check: { type: 'boolean' as const, description: 'Код выхода 1, если на Mac не проверенная версия или на GitHub вышла новее' }, json: { type: 'boolean' as const, description: 'Вывести JSON' } },
+        async run(input) {
+          const latest = await latestDriver();
+          const newer = newerUpstream(latest);
+          const macs: { hostId: string; machine: string; installed: string | null; notice: string | null }[] = [];
+          for (const h of (await bb.sdk.hosts.list()).filter(m => m.status === 'connected')) {
+            const info = await host.call('info', null, { hostId: h.id, timeoutMs: 15_000 }).catch(() => null);
+            if (info?.platform !== 'darwin') continue;
+            driverVersions.set(h.id, info.version);
+            macs.push({ hostId: h.id, machine: h.name, installed: info.version, notice: info.version ? driverNotice(info.version) : 'Cua Driver не установлен.' });
+          }
+          const attention = !!newer || macs.some(m => m.notice);
+          if (input.options.json) return { exitCode: input.options.check && attention ? 1 : 0, stdout: JSON.stringify({ pinned: DRIVER.version, latest, newerUpstream: newer, macs }, null, 2) };
+          const lines = [`Проверенная версия: ${DRIVER.version}`, `Последняя на GitHub: ${latest ?? 'не удалось узнать'}${newer ? ' — новее проверенной: проверить и выпустить плагин с ней (driver.ts)' : ''}`];
+          for (const m of macs) lines.push(`${m.machine} (${m.hostId}): ${m.installed ?? 'не установлен'}${m.notice ? ` — ${m.notice}` : ''}`);
+          if (!macs.length) lines.push('Подключённых Mac нет.');
+          return { exitCode: input.options.check && attention ? 1 : 0, stdout: lines.join('\n') };
         },
       }),
     },
@@ -416,6 +487,7 @@ export default function plugin(bb: BbPluginApi) {
       activeHosts(threadId).add(target.id);
       const label = `BB · ${(await agentName(threadId)) || 'агент'}`.slice(0, 60);
       if (signal?.aborted) return stoppedByBb(target, threadId, 'applescript', why);
+      if (halted(halts, threadId)) return refusedInTurn(target, threadId, 'applescript', why);
       let r: { ok: boolean; text: string; timedOut: boolean };
       try {
         r = await host.call('applescript', { script, timeoutMs, session, display: policy.showActions ? { ...lines, session, theme, label } : null }, { hostId: target.id, timeoutMs: timeoutMs + 30_000, ...(signal ? { signal } : {}) });
@@ -423,10 +495,8 @@ export default function plugin(bb: BbPluginApi) {
         if (signal?.aborted) return stoppedByBb(target, threadId, 'applescript', why);
         throw e;
       }
-      if (isStoppedText(r.text)) {
-        await onMacStop(target, threadId, 'applescript', why, isFreshStop(r.text));
-        return fail(STOPPED_MESSAGE(target.name));
-      }
+      const stopped = await onMacStopResult(target, threadId, 'applescript', why, r.text);
+      if (stopped) return stopped;
       await journal({ machine: target.name, threadId, tool: 'applescript', why, result: r.ok ? 'ok' : r.timedOut ? 'нет ответа (ждёт системного запроса?)' : 'ошибка' });
       const text = `[${target.name}] AppleScript → ${r.ok ? 'ok' : 'ошибка'} (приложения: ${targets.join(', ') || '—'})\n\n${r.text}`;
       return r.ok ? text : fail(text);
@@ -500,7 +570,8 @@ export default function plugin(bb: BbPluginApi) {
       if (tool === 'status') {
         const p = await policyOf(target.id);
         const access = `Доступ в BB: ${p.enabled ? 'включён' : 'ВЫКЛЮЧЕН'}; экран: ${p.screen ? 'да' : 'нет'}; управление: ${p.input ? 'да' : 'нет'}; мышь по координатам: ${p.pointer ? 'да' : 'нет'}; показ действий на экране: ${p.showActions ? 'да' : 'нет'}; вывод окна вперёд: ${p.foreground ? 'да' : 'нет'}; приложения: ${p.apps.length ? p.apps.join(', ') : 'все'}`;
-        return `[${target.name}] ${access}\n${LADDER}\n${(await host.call('status', null, { hostId: target.id })).text}`;
+        const dn = driverNotice(driverVersions.get(target.id) ?? null);
+        return `[${target.name}] ${access}\n${LADDER}\n${(await host.call('status', null, { hostId: target.id })).text}${dn ? `\n${dn}` : `\nCua Driver: проверенная версия ${DRIVER.version}.`}`;
       }
       return `[${target.name}]\n${(await host.call('describe', { tool: tool ?? null }, { hostId: target.id })).text}`;
     },
@@ -544,7 +615,7 @@ export default function plugin(bb: BbPluginApi) {
       const known = new Set(machines.map(m => m.id));
       const [views, latest] = await Promise.all([Promise.all(machines.map(describeMachine)), latestDriver()]);
       const candidates = synced.candidates.map(c => ({ ...c, entryName: synced.file.machines[c.orphan]?.fingerprint?.name ?? c.orphan }));
-      return { machines: views, latestDriver: latest, candidates, orphans: Object.keys(synced.file.machines).filter(k => !known.has(k)).length };
+      return { machines: views, latestDriver: latest, pinnedDriver: DRIVER.version, candidates, orphans: Object.keys(synced.file.machines).filter(k => !known.has(k)).length };
     },
     setPolicy: async ({ hostId, policy }) => {
       const file = parsePolicy((await settings.get()).accessPolicy);
@@ -573,11 +644,8 @@ export default function plugin(bb: BbPluginApi) {
       const r = await host.call('call', { tool: 'get_desktop_state', args: '{}', session: 'bb-settings-check', wantImage: true, maxImageWidth: 480 }, { hostId });
       return { ok: r.ok && !!r.image, message: r.ok ? 'Связь есть: снимок экрана получен.' : r.text.slice(0, 500), image: r.image ? { data: r.image.data, mimeType: r.image.mimeType } : null };
     },
-    install: async ({ hostId }) => {
-      const version = await latestDriver();
-      if (!version) return { ok: false, log: 'Не удалось узнать последнюю версию Cua Driver на GitHub.' };
-      return host.call('install', { version, teamId: CUA_TEAM_ID }, { hostId, timeoutMs: 600_000 });
-    },
+    // Only the release this plugin version was checked with (see driver.ts).
+    install: async ({ hostId }) => host.call('install', { version: DRIVER.version, teamId: CUA_TEAM_ID, sha256: DRIVER.sha256 }, { hostId, timeoutMs: 600_000 }),
     grant: async ({ hostId }) => host.call('grant', null, { hostId }),
     stopped: async () => {
       const entries: { hostId: string; machine: string; session: string; threadId: string; title: string; at: number }[] = [];
@@ -601,6 +669,7 @@ export default function plugin(bb: BbPluginApi) {
       return r;
     },
     stop: async ({ hostId, threadId }) => stopThread(threadId, hostId ? [hostId] : null, 'настройки плагина'),
+    revoke: async ({ hostId, threadId }) => stopThread(threadId, hostId ? [hostId] : null, 'настройки плагина', true),
     resume: async ({ hostId, threadId }) => resumeThread(threadId, hostId ? [hostId] : null),
     journal: async () => ({ entries: ((await bb.storage.kv.get<JournalEntry[]>('journal')) ?? []).slice(0, 30) }),
   });
@@ -623,7 +692,8 @@ export default function plugin(bb: BbPluginApi) {
       const target = await resolveMac(machine);
       const p = await policyOf(target.id);
       const st = await host.call('status', null, { hostId: target.id });
-      return { ok: true, text: `[${target.name}] доступ: ${p.enabled ? 'включён' : 'выключен'}; экран: ${p.screen ? 'да' : 'нет'}; действия: ${p.input ? 'да' : 'нет'}\n${LADDER}\n${st.text}` };
+      const dn = driverNotice(driverVersions.get(target.id) ?? null);
+      return { ok: true, text: `[${target.name}] доступ: ${p.enabled ? 'включён' : 'выключен'}; экран: ${p.screen ? 'да' : 'нет'}; действия: ${p.input ? 'да' : 'нет'}\n${LADDER}\n${st.text}${dn ? `\n${dn}` : ''}` };
     },
     agent_applescript: async ({ threadId, machine, script, why, timeoutS, step, goal }) => {
       await knownThread(threadId);
