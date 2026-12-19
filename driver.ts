@@ -11,10 +11,10 @@
  * replaced archive is refused even if the release's SHA256SUMS changed with it.
  */
 export const DRIVER: { readonly version: string; readonly sha256: Readonly<Record<string, string>> } = {
-  version: '0.54.0',
+  version: '0.77.1',
   sha256: {
-    'darwin-arm64': 'ab5f13f5f65c17e77ea234bbb0775ce4e08d47fcd59165bd193d2f36b200ad16',
-    'darwin-x86_64': '103c4fe742dcd94c65e778e3d21a56a3015b1c7c50141d0efe35aa3cf66a5c98',
+    'darwin-arm64': 'ee656649ed2a7b1cfaec9126f0ec2be41e9d94445fb15019c6e8ede2637a89a3',
+    'darwin-x86_64': 'bcd19f99aa2d7116b220005f381d690d74078f7cd376a34dc85acb6346b5fc0e',
   },
 };
 

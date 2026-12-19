@@ -2,6 +2,11 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/), versions: [SemVer](https://semver.org/). Git tags: `vX.Y.Z`.
 
+## [0.6.1] — 2026-12-19
+
+### Changed
+- Pinned Cua Driver raised 0.54.0 → 0.77.1 (sha256 for darwin-arm64 and darwin-x86_64 from the release's `SHA256SUMS`; archive layout checked). 0.77.1 is what the owner's Mac already runs with this plugin, so the «не проверено» notice goes away there; Macs on an older driver get «Обновить до 0.77.1».
+
 ## [0.6.0] — 2026-12-19
 
 ### Changed
