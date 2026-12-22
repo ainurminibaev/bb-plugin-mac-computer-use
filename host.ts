@@ -245,6 +245,9 @@ const lastPos = new Map<string, { x: number; y: number }>();
 
 const alive = (pid: number | null) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch { return false; } };
 
+/** Longest one driver CLI call may run (a run_steps batch); the HUD stays up for it. */
+const DRIVER_CALL_MS = 120_000;
+
 const STOP_REQUEST = join(OVERLAY_DIR, 'stop-request.json');
 const STOPPED = join(OVERLAY_DIR, 'stopped-sessions.json');
 /** Shared with other BB plugins acting on this Mac (Browser Relay): one Stop blocks them all. */
@@ -301,7 +304,8 @@ function watchStops(): void {
 }
 
 type Point = { x: number; y: number };
-type OverlayOpts = { theme: string; move?: Point | null; halo?: boolean; avoid?: { x: number; y: number; w: number; h: number } | null; count?: boolean };
+/** `busyMs`: an action is starting and may run this long; the HUD stays up meanwhile. Without it the Mac is idle again. */
+type OverlayOpts = { theme: string; move?: Point | null; halo?: boolean; avoid?: { x: number; y: number; w: number; h: number } | null; count?: boolean; busyMs?: number };
 const progress = new Map<string, { n: number; startedAt: number }>();
 
 /** One overlay process at a time: the pid file owner, started by this host worker (it exits when the worker dies). */
@@ -343,7 +347,7 @@ async function showOverlay(caption: Caption, pos: Point | null, ttlMs: number, o
   if (opts.count) pr.n++;
   progress.set(caption.session, pr);
   const tmp = `${OVERLAY_STATE}.tmp`;
-  await writeFile(tmp, JSON.stringify({ seq, ...caption, label: caption.label ?? 'BB', n: pr.n, startedAt: pr.startedAt, x: pos?.x ?? null, y: pos?.y ?? null, ttlMs, theme: opts.theme, move: opts.move ? { ...opts.move, ms: 300 } : null }));
+  await writeFile(tmp, JSON.stringify({ seq, ...caption, label: caption.label ?? 'BB', n: pr.n, startedAt: pr.startedAt, x: pos?.x ?? null, y: pos?.y ?? null, ttlMs, busy: !!opts.busyMs, busyMs: opts.busyMs ?? 0, theme: opts.theme, move: opts.move ? { ...opts.move, ms: 300 } : null }));
   await rename(tmp, OVERLAY_STATE);
   await ensureOverlay();
   if (!opts.move) return;
@@ -360,6 +364,23 @@ async function stoppedOverlay(session: string, revoked = false): Promise<void> {
   await mkdir(OVERLAY_DIR, { recursive: true });
   const tmp = `${OVERLAY_STATE}.tmp`;
   await writeFile(tmp, JSON.stringify({ seq: ++overlaySeq, end: true, stopped: true, revoked, session }));
+  await rename(tmp, OVERLAY_STATE);
+}
+
+/** The agent let the Mac go (`release` on its last action): the HUD says «Компьютер свободен» and hides until the next action. */
+async function releaseOverlay(session: string): Promise<void> {
+  if (!progress.has(session)) return;
+  await mkdir(OVERLAY_DIR, { recursive: true });
+  const tmp = `${OVERLAY_STATE}.tmp`;
+  await writeFile(tmp, JSON.stringify({ seq: ++overlaySeq, end: true, released: true, session }));
+  await rename(tmp, OVERLAY_STATE);
+}
+
+/** An action ended without its closing HUD update (an error): the Mac is idle, the idle timer runs from now. */
+async function settleOverlay(session: string): Promise<void> {
+  if (!progress.has(session)) return;
+  const tmp = `${OVERLAY_STATE}.tmp`;
+  await writeFile(tmp, JSON.stringify({ seq: ++overlaySeq, idle: true, session }));
   await rename(tmp, OVERLAY_STATE);
 }
 
@@ -499,6 +520,7 @@ export default experimental_defineHostEntry({
       const flight = inflight.begin(session ?? '', ctx?.signal);
       const signal = flight.ac.signal;
       watchStops();
+      let unsettled = false;    // the HUD was told an action is running and has not heard it ended
       try {
         const visible = !!(display?.show && session);
         const realMouse = visible && !!display?.realMouse;
@@ -516,7 +538,7 @@ export default experimental_defineHostEntry({
           if (props.delivery_mode && input.delivery_mode === undefined) input.delivery_mode = 'foreground';
         }
         const avoid = typeof input.element_token === 'string' ? frames.get(input.element_token) ?? null : null;
-        if (caption) await showOverlay(caption, target, 30_000, { ...opts, move: target, avoid, count: true }).catch(() => undefined);
+        if (caption) { await showOverlay(caption, target, 30_000, { ...opts, move: target, avoid, count: true, busyMs: DRIVER_CALL_MS + 5000 }).catch(() => undefined); unsettled = true; }
         // Visible mode: keep the target app in front so the user sees the action
         // (a bare foreground delivery would restore the previous app afterwards).
         if (realMouse && typeof input.pid === 'number' && (input.pid !== frontPid || Date.now() - frontAt > 5000) && !['bring_to_front', 'list_apps', 'list_windows', 'launch_app', 'get_window_state', 'get_desktop_state', 'zoom'].includes(tool)) {
@@ -537,7 +559,7 @@ export default experimental_defineHostEntry({
           const drive = async () => {
             driverBusy.set(key, (driverBusy.get(key) ?? 0) + 1);
             signal.addEventListener('abort', cut, { once: true });
-            try { return await run(driver, argv, 120_000, signal); }
+            try { return await run(driver, argv, DRIVER_CALL_MS, signal); }
             finally { signal.removeEventListener('abort', cut); driverBusy.set(key, (driverBusy.get(key) ?? 1) - 1); if (!driverBusy.get(key)) driverBusy.delete(key); }
           };
           let r = await drive();
@@ -566,6 +588,7 @@ export default experimental_defineHostEntry({
             const pos = realMouse ? target : (await cursorPosition(driver, session!).catch(() => null)) ?? lastPos.get(session!) ?? null;
             if (pos) lastPos.set(session!, pos);
             await showOverlay(caption!, pos, 4000, { ...opts, avoid }).catch(() => undefined);
+            unsettled = false;
           }
           return { ok: r.code === 0, exitCode: r.code, text: clip(text), image };
         } finally {
@@ -573,6 +596,7 @@ export default experimental_defineHostEntry({
         }
       } finally {
         flight.done();
+        if (unsettled && session && !signal.aborted) await settleOverlay(session).catch(() => undefined);
       }
     },
     describe: async ({ tool }) => {
@@ -611,19 +635,22 @@ export default experimental_defineHostEntry({
         if (await stops.isStopped(session)) return { ok: false, text: STOPPED_TEXT, timedOut: false };
         if ((await stops.pendingClick()) === session) { await stops.consumeClick(); await stoppedOverlay(session).catch(() => undefined); return { ok: false, text: INTERRUPTED_TEXT, timedOut: false }; }
       }
-      if (display) await showOverlay(display, null, timeoutMs, { theme: display.theme ?? 'dark', count: true }).catch(() => undefined);
+      if (display) await showOverlay(display, null, timeoutMs, { theme: display.theme ?? 'dark', count: true, busyMs: timeoutMs + 5000 }).catch(() => undefined);
       const flight = inflight.begin(session ?? '', ctx?.signal);
       watchStops();
+      let settled = !display;
       try {
         const r = await runAppleScript(script, timeoutMs, flight.ac.signal);
-        if (r.aborted) return { ok: false, text: r.text, timedOut: false };
-        if (display) await showOverlay(display, null, 4000, { theme: display.theme ?? 'dark' }).catch(() => undefined);
+        if (r.aborted) { settled = true; return { ok: false, text: r.text, timedOut: false }; }
+        if (display) { await showOverlay(display, null, 4000, { theme: display.theme ?? 'dark' }).catch(() => undefined); settled = true; }
         return { ok: r.ok, text: r.text, timedOut: r.timedOut };
       } finally {
         flight.done();
+        if (!settled && session) await settleOverlay(session).catch(() => undefined);
       }
     },
     endSession: async ({ session }) => { await endOverlay(session).catch(() => undefined); return { ok: true }; },
+    release: async ({ session }) => { await releaseOverlay(session).catch(() => undefined); return { ok: true }; },
     stopped: async () => ({ sessions: Object.entries(await stops.stopped()).map(([session, at]) => ({ session, at })) }),
     stop: async ({ session }) => {
       const { aborted } = await halt(session, false);

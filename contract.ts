@@ -67,6 +67,8 @@ export const hostContract = defineRpcContract({
   },
   /** The agent's turn ended: hide the session HUD. */
   endSession: { input: z.object({ session: z.string().max(100) }), output: z.object({ ok: z.boolean() }) },
+  /** The agent let the Mac go: hide the session HUD until its next action. */
+  release: { input: z.object({ session: z.string().max(100) }), output: z.object({ ok: z.boolean() }) },
   /** Sessions whose access was revoked (also 0.5.0 stops, which revoked). */
   stopped: { input: z.null(), output: z.object({ sessions: z.array(z.object({ session: z.string(), at: z.number() })) }) },
   unstop: { input: z.object({ session: z.string().max(100) }), output: z.object({ ok: z.boolean() }) },
@@ -154,6 +156,8 @@ export const agentRpcContract = defineRpcContract({
       timeoutS: z.number().int().min(1).max(300).default(60),
       step: z.string().trim().min(2).max(80).optional(),
       goal: z.string().trim().min(3).max(100).optional(),
+      /** Last action before work without the Mac: hide the HUD right after it. */
+      release: z.boolean().default(false),
     }),
     output: textResult,
   },
@@ -166,6 +170,8 @@ export const agentRpcContract = defineRpcContract({
       whyGui: z.string().trim().min(8).max(300),
       step: z.string().trim().min(2).max(80).optional(),
       goal: z.string().trim().min(3).max(100).optional(),
+      /** Last action before work without the Mac: hide the HUD right after it. */
+      release: z.boolean().default(false),
     }),
     output: textResult.extend({ image: z.object({ mimeType: z.string(), data: z.string() }).nullable() }),
   },

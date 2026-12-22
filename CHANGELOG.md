@@ -2,6 +2,15 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/), versions: [SemVer](https://semver.org/). Git tags: `vX.Y.Z`.
 
+## [0.6.2] — 2026-12-22
+
+### Fixed
+- The session HUD (step and «Стоп») no longer hangs on screen while the agent works without the Mac. It was cleared only at the end of the turn or after 2 minutes. Now the host marks each action as running (for its whole timeout, so a long action keeps the HUD up) and as finished; after 8 s with the Mac idle the HUD says «Компьютер свободен» and hides, and the next action brings it back. An action that ends with an error tells the HUD too (`idle`), so it cannot stay «running».
+
+### Added
+- `release` on `mac_action`, `mac_screenshot`, `mac_applescript` (and the agent RPC): true on the last Mac action before server work hides the HUD right after it. Host RPC `release {session}`.
+- `hud.test.ts`: the HUD rules run in the tests exactly as the overlay runs them.
+
 ## [0.6.1] — 2026-12-19
 
 ### Changed

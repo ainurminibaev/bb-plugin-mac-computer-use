@@ -21,6 +21,7 @@ const stepParam = z.string().trim().min(2).max(80).optional().describe('Подп
 
 const goalParam = z.string().trim().min(3).max(100).optional().describe('Общая цель работы на Mac для человека у экрана: «проверить работу плагина». Задай один раз в начале — она запоминается для треда; по умолчанию — название треда.');
 
+const releaseParam = z.boolean().default(false).describe('true на последнем действии на Mac перед работой без него (сервер, расчёты, ответ пользователю): после действия плашка на экране сразу сменится на «Компьютер свободен» и уберётся до следующего действия. Без этого она сама гаснет через несколько секунд простоя.');
 const machineParam = z.string().min(1).max(200).describe('Целевой Mac: ID машины BB (host_…) или её точное имя из `bb machine list`. Указывай явно.');
 
 type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean };
@@ -161,7 +162,7 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   /** Policy check + app allowlist + driver call, all in one place for both agent tools. */
-  async function guardedCall(machine: string, threadId: string, tool: string, args: Record<string, unknown>, why: string, step?: string, goal?: string, signal?: AbortSignal): Promise<ToolResult> {
+  async function guardedCall(machine: string, threadId: string, tool: string, args: Record<string, unknown>, why: string, step?: string, goal?: string, signal?: AbortSignal, release = false): Promise<ToolResult> {
     const t0 = Date.now();
     if (await denied(tool)) return fail(`Инструмент ${tool} запрещён настройкой плагина Mac Computer Use (deniedTools).`);
     const target = await resolveMac(machine);
@@ -199,6 +200,7 @@ export default function plugin(bb: BbPluginApi) {
     }
     const stopped = await onMacStopResult(target, threadId, tool, why, r.text);
     if (stopped) return stopped;
+    if (release) await releaseMac(target.id, session);
     void journal({ machine: target.name, threadId, tool, why, result: r.ok ? 'ok' : `ошибка ${r.exitCode}` });
     bb.log.info(`mac-computer-use timing ${tool}: total ${Date.now() - t0} ms, before host call ${tHost - t0} ms, host call ${Date.now() - tHost} ms`);
     const res = toResult(target, tool, r);
@@ -225,6 +227,8 @@ export default function plugin(bb: BbPluginApi) {
   // Threads that acted on a Mac in their current session: the HUD there closes when the turn ends.
   const threadHosts = new Map<string, Set<string>>();
   const activeHosts = (threadId: string) => { let s = threadHosts.get(threadId); if (!s) { s = new Set(); threadHosts.set(threadId, s); } return s; };
+  /** The agent let the Mac go: the HUD hides now, not at the end of the turn. Never fails the action. */
+  const releaseMac = (hostId: string, session: string) => host.call('release', { session }, { hostId, timeoutMs: 10_000 }).then(() => undefined, () => undefined);
   const endSessions = async (threadId: string) => {
     const hosts = threadHosts.get(threadId);
     if (!hosts) return;
@@ -472,7 +476,7 @@ export default function plugin(bb: BbPluginApi) {
   }));
 
   /** AppleScript through the «BB Automation» helper, with policy, Stop agent and journal. */
-  async function runScript(machine: string, threadId: string, script: string, why: string, timeout_s: number, step?: string, goal?: string, signal?: AbortSignal): Promise<ToolResult | string> {
+  async function runScript(machine: string, threadId: string, script: string, why: string, timeout_s: number, step?: string, goal?: string, signal?: AbortSignal, release = false): Promise<ToolResult | string> {
       const target = await resolveMac(machine);
       const policy = await policyOf(target.id);
       const targets = scriptTargets(script);
@@ -497,6 +501,7 @@ export default function plugin(bb: BbPluginApi) {
       }
       const stopped = await onMacStopResult(target, threadId, 'applescript', why, r.text);
       if (stopped) return stopped;
+      if (release) await releaseMac(target.id, session);
       await journal({ machine: target.name, threadId, tool: 'applescript', why, result: r.ok ? 'ok' : r.timedOut ? 'нет ответа (ждёт системного запроса?)' : 'ошибка' });
       const text = `[${target.name}] AppleScript → ${r.ok ? 'ok' : 'ошибка'} (приложения: ${targets.join(', ') || '—'})\n\n${r.text}`;
       return r.ok ? text : fail(text);
@@ -515,11 +520,12 @@ export default function plugin(bb: BbPluginApi) {
       why_gui: whyParam,
       step: stepParam,
       goal: goalParam,
+      release: releaseParam,
     }),
-    async execute({ machine, pid, window_id, image, why_gui, step, goal }, { threadId, signal }) {
+    async execute({ machine, pid, window_id, image, why_gui, step, goal, release }, { threadId, signal }) {
       const tool = pid !== undefined ? 'get_window_state' : 'get_desktop_state';
       const args = pid !== undefined ? { pid, ...(window_id !== undefined ? { window_id } : {}), include_screenshot: !!image, ...(image ? { max_image_dimension: 1024 } : {}) } : {};
-      return guardedCall(machine, threadId, tool, args, why_gui, step, goal, signal);
+      return guardedCall(machine, threadId, tool, args, why_gui, step, goal, signal, release);
     },
   });
 
@@ -534,9 +540,10 @@ export default function plugin(bb: BbPluginApi) {
       why_gui: whyParam,
       step: stepParam,
       goal: goalParam,
+      release: releaseParam,
     }),
-    async execute({ machine, tool, args, why_gui, step, goal }, { threadId, signal }) {
-      return guardedCall(machine, threadId, tool, args ?? {}, why_gui, step, goal, signal);
+    async execute({ machine, tool, args, why_gui, step, goal, release }, { threadId, signal }) {
+      return guardedCall(machine, threadId, tool, args ?? {}, why_gui, step, goal, signal, release);
     },
   });
 
@@ -551,9 +558,10 @@ export default function plugin(bb: BbPluginApi) {
       timeout_s: z.number().int().min(1).max(300).default(60).describe('Ожидание результата, с. Если на Mac открыт системный запрос, ждём ответа пользователя.'),
       step: stepParam,
       goal: goalParam,
+      release: releaseParam,
     }),
-    async execute({ machine, script, why, timeout_s, step, goal }, { threadId, signal }) {
-      return runScript(machine, threadId, script, why, timeout_s ?? 60, step, goal, signal);
+    async execute({ machine, script, why, timeout_s, step, goal, release }, { threadId, signal }) {
+      return runScript(machine, threadId, script, why, timeout_s ?? 60, step, goal, signal, release);
     },
   });
 
@@ -695,14 +703,14 @@ export default function plugin(bb: BbPluginApi) {
       const dn = driverNotice(driverVersions.get(target.id) ?? null);
       return { ok: true, text: `[${target.name}] доступ: ${p.enabled ? 'включён' : 'выключен'}; экран: ${p.screen ? 'да' : 'нет'}; действия: ${p.input ? 'да' : 'нет'}\n${LADDER}\n${st.text}${dn ? `\n${dn}` : ''}` };
     },
-    agent_applescript: async ({ threadId, machine, script, why, timeoutS, step, goal }) => {
+    agent_applescript: async ({ threadId, machine, script, why, timeoutS, step, goal, release }) => {
       await knownThread(threadId);
-      const { ok, text } = asText(await runScript(machine, threadId, script, why, timeoutS ?? 60, step, goal));
+      const { ok, text } = asText(await runScript(machine, threadId, script, why, timeoutS ?? 60, step, goal, undefined, release));
       return { ok, text };
     },
-    agent_action: async ({ threadId, machine, tool, args, whyGui, step, goal }) => {
+    agent_action: async ({ threadId, machine, tool, args, whyGui, step, goal, release }) => {
       await knownThread(threadId);
-      return asText(await guardedCall(machine, threadId, tool, args ?? {}, whyGui, step, goal));
+      return asText(await guardedCall(machine, threadId, tool, args ?? {}, whyGui, step, goal, undefined, release));
     },
   }, { experimental_discoverable: true, experimental_description: 'Mac Computer Use для агентов без инструментов mac_* (например, старая сессия Codex): те же политика доступа, остановка и журнал. Сначала командная строка, AppleScript — только здесь, а не через osascript в терминале.' });
 

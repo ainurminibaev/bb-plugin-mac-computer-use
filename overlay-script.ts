@@ -1,4 +1,21 @@
 // Overlay v3 (JXA). Kept as a string so the host bundle can write it to disk.
+/**
+ * When the session HUD lets the Mac go. Plain JS shared by the overlay and the
+ * tests: while an action runs (`busy`, until its deadline) the HUD stays; once
+ * the Mac is idle for `HUD_IDLE_MS` (the agent is thinking, the server works)
+ * it says «Компьютер свободен» and hides, and the next action brings it back.
+ */
+export const HUD_IDLE_MS = 8000;
+export const HUD_RULES_JS = String.raw`
+var HUD_IDLE_MS = ${HUD_IDLE_MS};
+function hudNext(s, now) {
+  if (!s.active) return 'keep';
+  if (s.busy && now < s.busyUntil) return 'keep';
+  var since = s.busy ? Math.max(s.lastAction, s.busyUntil) : s.lastAction;
+  return now - since > HUD_IDLE_MS ? 'release' : 'keep';
+}
+`;
+
 export const OVERLAY_JXA = String.raw`// BB Mac Computer Use — overlay v3 (JXA): shows which agent works on this Mac and why.
 // osascript -l JavaScript overlay.jxa.js <state.json> <parentPid>
 // - agent pointer: a soft blue glow under the REAL pointer (no second arrow)
@@ -144,6 +161,8 @@ function run(argv) {
     return Date.now() - t0;
   }
 
+${HUD_RULES_JS}
+  let busy = false, busyUntil = 0;
   const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let active = false, lastSeq = null, lastMtime = 0, lastAction = 0, startedAt = 0, stepNo = 0, stepText = '', spinI = 0, lastSpin = 0, lastPtr = { x: -1, y: -1 }, hideAt = 0, hiddenSince = Date.now();
   const fmt = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
@@ -159,6 +178,7 @@ function run(argv) {
       fade([hud], 1, 160);
     }
     active = true; hideAt = 0; lastAction = Date.now();
+    busy = !!st.busy; busyUntil = busy ? Date.now() + (Number(st.busyMs) || 125000) : 0;
     title.setStringValue($(String(st.title || '').slice(0, 160)));
     stepNo = Number(st.n) || stepNo; stepText = String(st.step || '');
     drawPointer(String(st.label || 'BB'));
@@ -196,7 +216,8 @@ function run(argv) {
       if (st && st.quit) break;
       if (st && st.seq !== lastSeq) {
         lastSeq = st.seq;
-        if (st.end) { if (session && (!st.session || st.session === session)) finish(st.stopped ? (st.revoked ? 'Доступ этого треда к Mac отозван' : 'Остановлено · действие прервано') : 'Готово · BB', st.stopped ? 3000 : 1500); }
+        if (st.end) { if (session && (!st.session || st.session === session)) { busy = false; finish(st.stopped ? (st.revoked ? 'Доступ этого треда к Mac отозван' : 'Остановлено · действие прервано') : st.released ? 'Компьютер свободен · BB' : 'Готово · BB', st.stopped ? 3000 : st.released ? 1200 : 1500); } }
+        else if (st.idle) { if (active && st.session === session) { busy = false; lastAction = Date.now(); } }
         else startOrUpdate(st);
       }
     }
@@ -207,7 +228,7 @@ function run(argv) {
       if (Date.now() - lastSpin > 110) { spinI++; lastSpin = Date.now(); refresh(); }
       const f = hud.frame.origin;                                        // remember a user drag
       if (hudSet && (Math.abs(f.x - hudSet.x) > 1 || Math.abs(f.y - hudSet.y) > 1)) { hudSet = { x: f.x, y: f.y }; writeText(posPath, JSON.stringify(hudSet)); }
-      if (Date.now() - lastAction > 120000) finish('Нет действий 2 минуты · BB', 1500);
+      if (hudNext({ active: active, busy: busy, busyUntil: busyUntil, lastAction: lastAction }, Date.now()) === 'release') { busy = false; finish('Компьютер свободен · BB', 1200); }
     }
     if (hideAt && Date.now() > hideAt) hideAll();
     if (!active && !hideAt && hud.alphaValue === 0 && Date.now() - hiddenSince > 8000) break;  // idle: exit
