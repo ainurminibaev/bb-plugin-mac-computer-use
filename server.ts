@@ -1,8 +1,8 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { PluginCliError, cliCommand, defineCli } from '@get-bb/plugin-sdk';
-import { addStop, halted, holdDispatch, isInterruptedText, isStoppedText, removeStop, resumeRefusal, sessionOf, type Halts, type StoppedThreads } from './stop';
+import { addStop, halted, holdDispatch, isInterruptedText, isStoppedText, removeStop, resumeRefusal, sessionOf, threadOf, type Halts, type StoppedThreads } from './stop';
 import { z } from 'zod';
-import { agentRpcContract, hostContract, rpcContract, type CallResult, type MachineView } from './contract';
+import { agentRpcContract, hostContract, hostSignals, rpcContract, type CallResult, type MachineView } from './contract';
 import { scriptTargets } from './automation-applet';
 import { DRIVER, driverNotice, newerUpstream } from './driver';
 import { appAllowed, bindOrphan, caption, collectPids, decide, decideScript, normName, parsePolicy, rebindOrphans, type BindCandidate, type HostTraits, policyFor, policyFileSchema, type MachinePolicy } from './policy';
@@ -40,7 +40,7 @@ export default function plugin(bb: BbPluginApi) {
     overlayTheme: { type: 'select', label: 'Оформление плашки на Mac', options: ['dark', 'light', 'accent'], experimental_optionLabels: { dark: 'Тёмное (по умолчанию)', light: 'Светлое', accent: 'Синее' }, default: 'dark' },
     maxImageWidth: { type: 'number', label: 'Максимальная ширина снимка экрана для агента, px', experimental_schema: z.number().int().min(480).max(4096), default: 1568 },
   });
-  const host = bb.hosts.experimental_client({ contract: hostContract });
+  const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
 
   async function policyOf(hostId: string): Promise<MachinePolicy> {
     let file = parsePolicy((await settings.get()).accessPolicy);
@@ -324,6 +324,16 @@ export default function plugin(bb: BbPluginApi) {
     }
     return null;
   }
+
+  // HUD «Стоп» between two actions (the agent thinks or works on the server): the turn stops now, access stays.
+  host.experimental_onSignal('hudStop', async ({ hostId, payload }) => {
+    const threadId = threadOf(payload.session);
+    // Not in a turn that used this Mac: a late click must not hit anything else.
+    if (!threadId || !threadHosts.get(threadId)?.has(hostId)) return;
+    haltTurn(threadId);
+    const stopped = await stopBbThread(threadId);
+    await journal({ machine: hostId, threadId, tool: 'stop', why: 'кнопка «Стоп» на плашке между действиями', result: stopped ? 'ход остановлен' : 'ход не остановлен' });
+  });
 
   /** A call after «Стоп» in the same turn: refused without touching the Mac. */
   async function refusedInTurn(target: { id: string; name: string }, threadId: string, tool: string, why: string): Promise<ToolResult> {

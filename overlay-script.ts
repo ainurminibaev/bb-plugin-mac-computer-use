@@ -111,7 +111,7 @@ function run(argv) {
   const target = $.BBStopTarget3.alloc.init;
   const stopBtn = $.NSButton.buttonWithTitleTargetAction('Стоп', target, 'stop:');
   stopBtn.setBezelStyle(1); stopBtn.setControlSize(2); stopBtn.setFont($.NSFont.systemFontOfSize(11));
-  stopBtn.setToolTip('Остановить агента: отозвать доступ этого сеанса'); stopBtn.cell.setAccessibilityLabel($('Остановить агента'));
+  stopBtn.setToolTip('Прервать действие и остановить ход агента; доступ к Mac сохраняется'); stopBtn.cell.setAccessibilityLabel($('Остановить агента'));
   stopBtn.sizeToFit; hud.contentView.addSubview(stopBtn);
 
   function theme(name) {
@@ -217,7 +217,6 @@ ${HUD_RULES_JS}
       if (st && st.seq !== lastSeq) {
         lastSeq = st.seq;
         if (st.end) { if (session && (!st.session || st.session === session)) { busy = false; finish(st.stopped ? (st.revoked ? 'Доступ этого треда к Mac отозван' : 'Остановлено · действие прервано') : st.released ? 'Компьютер свободен · BB' : 'Готово · BB', st.stopped ? 3000 : st.released ? 1200 : 1500); } }
-        else if (st.idle) { if (active && st.session === session) { busy = false; lastAction = Date.now(); } }
         else startOrUpdate(st);
       }
     }
@@ -231,7 +230,13 @@ ${HUD_RULES_JS}
       if (hudNext({ active: active, busy: busy, busyUntil: busyUntil, lastAction: lastAction }, Date.now()) === 'release') { busy = false; finish('Компьютер свободен · BB', 1200); }
     }
     if (hideAt && Date.now() > hideAt) hideAll();
-    if (!active && !hideAt && hud.alphaValue === 0 && Date.now() - hiddenSince > 8000) break;  // idle: exit
+    if (!active && !hideAt && hud.alphaValue === 0 && Date.now() - hiddenSince > 8000) {        // idle: exit
+      // Give up the pid file first, then look once more: an action that still saw us alive is shown, not lost.
+      fm.removeItemAtPathError($(pidPath), null);
+      const last = fm.attributesOfItemAtPathError($(statePath), null);
+      if (last.isNil() || last.fileModificationDate.timeIntervalSince1970 === lastMtime || readText(pidPath)) break;
+      writeText(pidPath, String(myPid)); hiddenSince = Date.now();
+    }
   }
   if (Number(readText(pidPath) || 0) === myPid) fm.removeItemAtPathError($(pidPath), null);
   return 'bye';

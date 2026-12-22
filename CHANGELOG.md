@@ -2,6 +2,19 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/), versions: [SemVer](https://semver.org/). Git tags: `vX.Y.Z`.
 
+## [0.6.3] — 2026-12-22
+
+### Fixed
+- A quick action ending in parallel no longer marks the Mac idle while a long one still runs, in the same thread or in another thread on this Mac: the HUD goes back to the running action. `release` is ignored while the thread still acts.
+- Parallel updates of the HUD state are written one after another; before, one could be lost, leaving an old step on screen until its deadline (about 2 minutes).
+- «Стоп» on the HUD between two actions stops the BB turn at once (host signal `hudStop`), not at the thread's next Mac action. Access stays. A click left over from a finished turn is dropped.
+- «Стоп» pressed while an action's answer was being prepared now stops the turn too, and the old step no longer comes back over «Остановлено».
+- An action starting in the moment the idle overlay process exits is shown.
+- The «Стоп» tooltip said it revokes access; it does not since 0.6.0.
+
+### Changed
+- The host side of the HUD lives in `hud.ts`. `hud.test.ts` runs the real overlay script on a fake macOS with a virtual clock.
+
 ## [0.6.2] — 2026-12-22
 
 ### Fixed

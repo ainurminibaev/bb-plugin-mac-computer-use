@@ -86,6 +86,9 @@ export const hostContract = defineRpcContract({
   apps: { input: z.object({ pids: z.array(z.number().int().positive()).max(50) }), output: z.object({ apps: z.array(appSchema) }) },
 });
 
+/** What the Mac tells BB's server on its own: a HUD «Стоп» click while none of the thread's actions runs. */
+export const hostSignals = { hudStop: { payload: z.object({ session: z.string().min(1).max(100) }) } };
+
 /** RPC the settings screen calls on the BB server. */
 export const machineViewSchema = z.object({
   id: z.string(),
